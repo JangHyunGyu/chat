@@ -561,7 +561,7 @@ a { color: var(--accent); text-decoration: none; }
 
 /* Sidebar settings button */
 .sidebar-footer {
-    padding: 8px 12px;
+    padding: 8px 12px 58px;
     border-top: 1px solid var(--border-dark);
     flex-shrink: 0;
 }
@@ -604,6 +604,9 @@ a { color: var(--accent); text-decoration: none; }
         padding: 6px 14px;
     }
     .archerlab-link:hover { transform: scale(1.08); }
+    #app[data-mobile-view="chat"] .input-area {
+        padding-left: 58px;
+    }
 }
 
 .btn-settings-sidebar {
