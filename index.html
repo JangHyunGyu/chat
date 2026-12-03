@@ -41,8 +41,7 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
 <script src="js/immersive.js?v=20260916-immersive-disabled-v1" defer></script>
-  <script src="/assets/js/archerlab-session.js" defer data-archerlab-account data-account-theme="auto" data-account-position="bottom-left"></script>
-  <script src="/assets/js/account-badge-clearance.js?v=20261203-v3" defer data-pad=".mobile-nav-inner"></script>
+  <script src="/assets/js/archerlab-session.js" defer data-archerlab-account data-account-theme="auto" data-account-position="top-right"></script>
     <meta property="og:image:secure_url" content="https://chat.archerlab.dev/assets/images/social/chat-representative.png">
 
     <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebPage","@id":"https://chat.archerlab.dev/#webpage","url":"https://chat.archerlab.dev/","primaryImageOfPage":{"@type":"ImageObject","url":"https://chat.archerlab.dev/assets/images/social/chat-representative.png","width":1254,"height":1254}}</script>
@@ -115,7 +114,10 @@
                     <span class="lobby-title">🌐 로비 채팅</span>
                     <span class="lobby-user-count" id="lobby-user-count">연결 중...</span>
                 </div>
-                <button id="btn-welcome-create" class="btn-primary btn-sm-text">+ 새 채팅방</button>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                    <span data-archerlab-account-slot></span>
+                    <button id="btn-welcome-create" class="btn-primary btn-sm-text">+ 새 채팅방</button>
+                </div>
             </div>
             <div id="lobby-messages" class="messages-area"></div>
             <div class="input-area">
@@ -142,6 +144,7 @@
                     </div>
                 </div>
                 <div class="chat-header-right">
+                    <span data-archerlab-account-slot></span>
                     <button id="btn-header-invite-user" class="btn-header-invite" style="display:none" title="사용자 초대">👤 초대</button>
                     <button id="btn-pin-message" class="btn-icon" style="display:none" title="공지 등록">📌 공지</button>
                     <button id="btn-toggle-members" class="btn-icon" title="참여자 목록">👥 참여자</button>
