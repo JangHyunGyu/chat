@@ -1514,9 +1514,9 @@ input[type="range"] {
 
     .users-panel {
         position: fixed;
-        top: 0;
+        top: var(--chat-header-h);
         right: 0;
-        height: 100vh;
+        height: calc(100dvh - var(--chat-header-h));
         width: var(--users-w);
         z-index: 700;
         transform: translateX(100%);
