@@ -11,8 +11,8 @@
 //                                    that makes the row's controls smaller, before wrapping)
 //     data-below=".hud"             (below: push down to 8px under the badge)
 //     data-pad=".nav-inner"></script> (pad: start the row's content 8px right of the badge)
-// --account-clear-right on <html> holds the x position (px) where free space in the badge
-// row starts, for pages whose other controls in that row need to stay clear too.
+// --account-clear-right / --account-clear-left on <html> hold the clear edge distance (px)
+// for pages whose other controls in the badge row need to stay clear too.
 // While targets sit on the line under the badge, <html> has data-account-wrap, so page CSS
 // can make room for that line.
 // Only controls that actually share the badge's space are touched, and they
@@ -33,7 +33,7 @@
   const compact = !!script && script.hasAttribute('data-compact');
   if (!besideSels.length && !belowSels.length && !padSels.length) return;
 
-  const STYLE_PROPS = ['left', 'top', 'margin-left', 'margin-top', 'padding-left', 'translate'];
+  const STYLE_PROPS = ['left', 'top', 'margin-left', 'margin-top', 'padding-left', 'padding-right', 'translate'];
   const root = document.documentElement;
   const placed = new Map();
   const overflow = new Map();
@@ -156,7 +156,21 @@
   const hits = (a, c, gap) => a.left < c.right + gap && a.right > c.left - gap
     && a.top < c.bottom && a.bottom > c.top;
 
+  let isPlacing = false;
+  let bodyObserver = null;
+
   function placeAll() {
+    if (isPlacing) return;
+    isPlacing = true;
+    try {
+      runPlaceAll();
+    } finally {
+      if (bodyObserver) bodyObserver.takeRecords();
+      isPlacing = false;
+    }
+  }
+
+  function runPlaceAll() {
     const badge = document.querySelector(BADGE_SEL);
     const beside = nodes(besideSels);
     const row = nodes(rowSels).filter((el) => !beside.includes(el));
@@ -167,11 +181,13 @@
     // Measure every control from its own layout first.
     [...beside, ...row, ...push, ...below, ...pad].forEach(restore);
     root.style.removeProperty('--account-clear-right');
+    root.style.removeProperty('--account-clear-left');
     root.removeAttribute('data-account-wrap');
     root.removeAttribute('data-account-compact');
     if (!badge || badge.getAttribute('data-mode') !== 'floating') return;
     const b = box(badge);
     if (!b) return;
+    const isRight = (badge.getAttribute('data-position') || '').endsWith('right');
     const sameRow = (r) => r.top < b.bottom - 2 && r.bottom > b.top + 2;
     const midY = (b.top + b.bottom) / 2;
     const viewW = root.clientWidth || window.innerWidth;
@@ -184,17 +200,27 @@
       natural.set(el, r);
       overflow.set(el, el.scrollWidth - el.clientWidth);
     });
-    // Left to right, each control that the badge (or a control moved before it)
-    // would cover moves just past it.
+    // Left-to-right (or right-to-left when badge is on right), move colliding controls past it.
     const order = beside.filter((el) => natural.has(el))
-      .sort((p, q) => natural.get(p).left - natural.get(q).left);
+      .sort((p, q) => (isRight
+        ? natural.get(q).right - natural.get(p).right
+        : natural.get(p).left - natural.get(q).left));
     const besideAll = () => {
       const moved = [];
-      let edge = b.right;
+      let edge = isRight ? b.left : b.right;
       order.forEach((el) => {
         const r = box(el);
-        if (!r || r.left >= edge + GAP - 0.5 || r.right <= b.left) return;
+        if (!r) return;
         const dy = midY - (r.top + r.bottom) / 2;
+        if (isRight) {
+          if (r.right <= edge - GAP + 0.5 || r.left >= b.right) return;
+          shiftBy(el, (edge - GAP) - r.right, Math.abs(dy) <= 16 ? dy : 0);
+          moved.push(el);
+          edge = Math.min(edge, el.getBoundingClientRect().left);
+          root.style.setProperty('--account-clear-left', `${Math.ceil(viewW - edge + GAP)}px`);
+          return;
+        }
+        if (r.left >= edge + GAP - 0.5 || r.right <= b.left) return;
         shiftBeside(el, edge + GAP - r.left, Math.abs(dy) <= 16 ? dy : 0);
         moved.push(el);
         edge = Math.max(edge, el.getBoundingClientRect().right);
@@ -230,22 +256,39 @@
           inWay = besideAll();
         }
       }
-      if (!fits) wrap(inWay, row, natural, b, viewW);
+      if (!fits) wrap(inWay, row, natural, b, viewW, isRight);
     }
     if (inWay.length) pushClear(push, [...beside, ...row].filter((el) => placed.has(el)));
+    if (inWay.length === 0 && !root.hasAttribute('data-account-wrap')) {
+      if (isRight) root.style.setProperty('--account-clear-left', `${Math.ceil(viewW - b.left + GAP)}px`);
+      else root.style.setProperty('--account-clear-right', `${Math.ceil(b.right + GAP)}px`);
+    }
+    const topObstacles = [b, ...[...beside, ...row].filter((el) => placed.has(el)).map((el) => box(el)).filter(Boolean)];
 
     below.forEach((el) => {
       const r = box(el);
       if (!r) return;
-      const hit = r.left < b.right + GAP && r.right > b.left - GAP && r.top < b.bottom + GAP && r.bottom > b.top;
-      if (!hit) return;
-      settleDown(el, b.bottom + GAP);
+      const hitObs = topObstacles.filter((obs) =>
+        r.left < obs.right + GAP && r.right > obs.left - GAP &&
+        r.top < obs.bottom + GAP && r.bottom > obs.top
+      );
+      if (!hitObs.length) return;
+      settleDown(el, Math.max(...hitObs.map((o) => o.bottom)) + GAP);
     });
 
     pad.forEach((el) => {
       const r = box(el);
-      if (!r || !sameRow(r) || r.left > b.right) return;
+      if (!r || !sameRow(r)) return;
       const cs = getComputedStyle(el);
+      if (isRight) {
+        if (r.right < b.left) return;
+        const needR = r.right - (b.left - GAP) - px(cs.borderRightWidth);
+        if (px(cs.paddingRight) >= needR) return;
+        remember(el);
+        el.style.setProperty('padding-right', `${needR}px`);
+        return;
+      }
+      if (r.left > b.right) return;
       const need = b.right + GAP - r.left - px(cs.borderLeftWidth);
       if (px(cs.paddingLeft) >= need) return;
       remember(el);
@@ -274,24 +317,53 @@
   }
 
   // Not enough room beside the badge: put the targets on a line under it,
-  // starting at the badge's left edge, 8px apart, never past the screen edge.
-  function wrap(targets, row, natural, b, viewW) {
+  // 8px apart, never past the screen edge.
+  function wrap(targets, row, natural, b, viewW, isRight) {
     targets.forEach(restore);
     root.setAttribute('data-account-wrap', '');
-    root.style.setProperty('--account-clear-right', `${Math.ceil(b.right + GAP)}px`);
+    if (isRight) root.style.setProperty('--account-clear-left', `${Math.ceil(viewW - b.left + GAP)}px`);
+    else root.style.setProperty('--account-clear-right', `${Math.ceil(b.right + GAP)}px`);
     const stay = row.filter((el) => natural.has(el));
     const crowded = stay.filter((el) => {
       const r = box(el);
       const n = natural.get(el);
-      return !r || r.width < minWidth(el, n) || r.right > viewW - 2 || hits(r, b, GAP / 2);
+      return !r || r.width < minWidth(el, n) || r.right > viewW - 2 || r.left < 2 || hits(r, b, GAP / 2);
     });
-    if (crowded.length) root.style.removeProperty('--account-clear-right');
+    if (crowded.length) {
+      root.style.removeProperty('--account-clear-right');
+      root.style.removeProperty('--account-clear-left');
+    }
     const moving = [...targets, ...crowded];
     const fixed = stay.filter((el) => !crowded.includes(el)).map(box).filter(Boolean);
-    const maxRight = viewW - Math.max(b.left, GAP);
-    let x = b.left;
     let y = b.bottom + GAP;
     let lineH = 0;
+    if (isRight) {
+      const minLeft = Math.max(viewW - b.right, GAP);
+      let rx = b.right;
+      moving.forEach((el) => {
+        const r = box(el);
+        if (!r) return;
+        for (let guard = 0; guard < 20; guard += 1) {
+          if (rx < b.right && rx - r.width < minLeft) {
+            rx = b.right;
+            y += lineH + GAP;
+            lineH = 0;
+          }
+          const spot = { left: rx - r.width, right: rx, top: y, bottom: y + r.height };
+          const block = fixed.find((f) => hits(spot, f, GAP));
+          if (!block) break;
+          rx = block.left - GAP;
+        }
+        shiftBy(el, (rx - r.width) - r.left, y - r.top);
+        el.setAttribute('data-account-wrap', '');
+        fixed.push({ left: rx - r.width, right: rx, top: y, bottom: y + r.height });
+        rx -= r.width + GAP;
+        lineH = Math.max(lineH, r.height);
+      });
+      return;
+    }
+    const maxRight = viewW - Math.max(b.left, GAP);
+    let x = b.left;
     moving.forEach((el) => {
       const r = box(el);
       if (!r) return;
@@ -357,9 +429,23 @@
     window.addEventListener('load', schedule);
     // Entrance animations end in a different place from where they start.
     document.addEventListener('animationend', schedule, true);
+    window.addEventListener('archerlab:session', schedule);
     if (window.visualViewport) window.visualViewport.addEventListener('resize', schedule);
     if (typeof MutationObserver === 'function') {
-      new MutationObserver(schedule).observe(document.body, { childList: true });
+      bodyObserver = new MutationObserver((mutations) => {
+        if (isPlacing) return;
+        const relevant = mutations.some((m) => {
+          const t = m.target;
+          return !t || !t.closest || !t.closest('archerlab-account-portal');
+        });
+        if (relevant) schedule();
+      });
+      bodyObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'data-screen', 'data-state']
+      });
     }
   }
 

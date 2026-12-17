@@ -2726,3 +2726,127 @@ button.term-mi:focus-visible { outline: 1px solid currentColor; outline-offset: 
    :root[data-theme="terminal"] .sidebar { display: none !important; }
    :root[data-theme="terminal"] .users-panel { display: none !important; }
 }
+
+.mobile-only-slot {
+    display: none;
+}
+
+.sidebar-brand-actions,
+.users-header-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+@media (max-width: 767px) {
+    .mobile-only-slot {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+        --al-min-height: 34px;
+        --al-compact-size: 34px;
+        --al-font-size: 11px;
+    }
+
+    .sidebar-brand,
+    .lobby-header,
+    .chat-header,
+    .users-header {
+        flex-wrap: nowrap;
+        gap: 6px;
+    }
+
+    .users-header {
+        justify-content: space-between;
+        min-height: 44px;
+        height: auto;
+        padding-block: 6px;
+    }
+
+    :root[data-theme="excel"] .users-header {
+        min-height: 42px;
+        height: auto;
+        padding: 4px 8px;
+    }
+
+    .lobby-header-right,
+    .chat-header-right {
+        flex-wrap: nowrap;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+
+    .lobby-header-right > [data-archerlab-account-slot],
+    .chat-header-right > [data-archerlab-account-slot] {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+        --al-min-height: 34px;
+        --al-compact-size: 34px;
+    }
+}
+
+@media (max-width: 420px) {
+    .lobby-header, .chat-header {
+        padding: 0 8px;
+        gap: 4px;
+    }
+
+    .lobby-header-left {
+        gap: 4px;
+        overflow: hidden;
+    }
+
+    .lobby-title {
+        font-size: 12.5px;
+        gap: 4px;
+        flex-shrink: 0;
+    }
+
+    .lobby-title svg {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+    }
+
+    .lobby-user-count {
+        font-size: 10px;
+        padding: 2px 6px;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .lobby-header-right,
+    .chat-header-right {
+        gap: 4px;
+    }
+
+    .btn-sm-text {
+        min-height: 32px;
+        padding: 4px 8px;
+        font-size: 11px;
+    }
+
+    .lobby-header-right > [data-archerlab-account-slot],
+    .chat-header-right > [data-archerlab-account-slot] {
+        --al-min-height: 32px;
+        --al-compact-size: 32px;
+        --al-padding: 0 8px;
+        --al-font-size: 10.5px;
+    }
+}
+
+@media (max-width: 400px) {
+    .sidebar-brand .archerlab-link {
+        width: 34px;
+        min-width: 34px;
+        padding: 0;
+        justify-content: center;
+    }
+
+    .sidebar-brand .archerlab-link span {
+        display: none;
+    }
+}
