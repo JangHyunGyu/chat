@@ -390,7 +390,7 @@ class WorkChat {
             try {
                 await this.lobbyNet.createRoom(RELAY_URL, this.nickname, null);
             } catch (_err) {
-                this.addLobbyMessage('', '로비 채팅 연결 실패. 새로고침 해주세요.', 'system');
+                this.addLobbyMessage('', '로비 채팅 연결 실패. 새로고침해 주세요.', 'system');
             }
         }
     }
@@ -675,7 +675,7 @@ class WorkChat {
 
     updateLobbyCount() {
         const el = document.getElementById('lobby-user-count');
-        if (el) el.textContent = `${this.lobbyUsers.length}명 온라인`;
+        if (el) el.textContent = `${this.lobbyUsers.length}명 접속 중`;
         if (!this.currentRoomId) this.renderLobbyUsers();
     }
 
@@ -1035,7 +1035,7 @@ class WorkChat {
         list.innerHTML = '';
 
         if (candidates.length === 0) {
-            list.innerHTML = '<div class="invite-empty">초대할 수 있는 온라인 사용자가 없습니다.</div>';
+            list.innerHTML = '<div class="invite-empty">초대할 수 있는 접속자가 없습니다.</div>';
         } else {
             for (const u of candidates) {
                 const item = document.createElement('div');
@@ -1320,7 +1320,7 @@ class WorkChat {
             this.fetchAndRenderRooms();
             this.startRoomListRefresh();
             this.connectToLobbyChat();
-            this.showToast('채팅방에서 내보내기 되었습니다.');
+            this.showToast('채팅방에서 퇴장 처리되었습니다.');
         });
 
         // Host transfer (server broadcasts to all via default case)
@@ -1443,7 +1443,7 @@ class WorkChat {
         document.getElementById('btn-copy-invite').addEventListener('click', () => { var __oc20;
             const link = this.generateInviteLink();
             (((__oc20 = navigator.clipboard) === null || __oc20 === void 0 ? void 0 : __oc20.writeText(link).then(() => {
-        this.showToast('초대 링크가 클립보드에 복사되었습니다.');
+        this.showToast('초대 링크를 복사했습니다.');
     }).catch(() => {
         prompt('초대 링크 (복사해서 공유하세요):', link);
     })));
