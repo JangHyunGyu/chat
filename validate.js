@@ -14,8 +14,8 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = __dirname;
-const APP_VERSION = '3';
-const STYLE_VERSION = '5';
+const APP_VERSION = '4';
+const STYLE_VERSION = '7';
 const errors = [];
 const warnings = [];
 

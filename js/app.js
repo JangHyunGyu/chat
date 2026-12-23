@@ -6,11 +6,18 @@ const LOBBY_GAME_ID = 'workchat-lobby';
 const LOBBY_ROOM_ID = 'global';
 const MAX_PLAYERS_DEFAULT = 10;
 const MAX_PLAYERS_LIMIT = 100;
+const NICKNAME_MAX = 12; // 릴레이가 이름을 자르는 길이와 동일
+const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
+const LOBBY_RETRY_DELAYS = [2000, 5000, 15000];
+
+function normalizeNickname(value) {
+    return String(value || '').trim().slice(0, NICKNAME_MAX).trim();
+}
 
 // ─── PWA: Service Worker Registration ───
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js?v=3').catch(() => {});
+    navigator.serviceWorker.register('/sw.js?v=4').catch(() => {});
     });
 }
 
@@ -30,7 +37,10 @@ class WorkChat {
         this.lobbyNet = new NetworkClient(LOBBY_GAME_ID);  // Lobby chat
 
         // Settings
-        this.nickname = localStorage.getItem('wc_nickname') || '';
+        this.nickname = normalizeNickname(localStorage.getItem('wc_nickname'));
+        // 현재 연결에 실제로 등록된 이름 (닉네임 변경은 다음 입장부터 적용)
+        this.joinedName = this.nickname;
+        this.lobbyJoinedName = this.nickname;
         this.theme = localStorage.getItem('wc_theme') || 'midnight';
         this.opacity = parseFloat(localStorage.getItem('wc_opacity') || '1');
 
@@ -49,6 +59,13 @@ class WorkChat {
         // Lobby state
         this.roomListTimer = null;
         this.pendingJoinRoom = null;
+        this._pendingRoomSettings = null;
+        this._joinPassword = null;
+        this._lobbyConnecting = null;
+        this._lobbyJoined = false;
+        this._lobbyEverJoined = false;
+        this._lobbyRetryCount = 0;
+        this._lobbyRetryTimer = null;
 
         // Typing indicator
         this.typingUsers = {};
@@ -61,7 +78,7 @@ class WorkChat {
         this.pinnedMessage = null;
 
         // Emoji reactions
-        this.reactions = {};
+        this.reactions = new Map();
 
         // DM pending invite
         this._pendingDMInvite = null;
@@ -70,6 +87,7 @@ class WorkChat {
         this._lastRoomId = null;
         this._lastRoomPassword = null;
         this._reconnectTimer = null;
+        this._previousPlayerIds = new Set(); // 끊긴 내 이전 세션 ID
 
         this.init();
     }
@@ -95,7 +113,7 @@ class WorkChat {
             // 방에 있었는데 연결이 끊긴 경우 → 재접속
             if (this._lastRoomId && !this.currentRoomId && !this.network.connected) {
                 this.showToast('재접속 중...');
-                this.doJoinRoom(this._lastRoomId, this._lastRoomPassword);
+                this.doJoinRoom(this._lastRoomId, this._lastRoomPassword, true);
                 return;
             }
             // 로비에 있는 경우 → 로비 채팅 재연결 + 방 목록 갱신
@@ -380,19 +398,42 @@ class WorkChat {
 
     // ─────────────────── Lobby Chat ───────────────────
 
-    async connectToLobbyChat() {
-        if (this.lobbyNet.connected) return;
-        this.addLobbyMessage('', '로비에 연결 중...', 'system');
+    connectToLobbyChat(isRetry = false) {
+        if (this.lobbyNet.connected) return Promise.resolve();
+        // 동시에 두 번 연결하면 앞선 연결이 끊기므로 진행 중인 요청 공유
+        if (this._lobbyConnecting) return this._lobbyConnecting;
+        clearTimeout(this._lobbyRetryTimer);
+        this._lobbyConnecting = this.openLobbyConnection(isRetry)
+            .then(() => { this._lobbyConnecting = null; });
+        return this._lobbyConnecting;
+    }
+
+    async openLobbyConnection(isRetry) {
+        if (!isRetry) this.addLobbyMessage('', '로비에 연결 중...', 'system');
         try {
             await this.lobbyNet.joinRoom(RELAY_URL, LOBBY_ROOM_ID, this.nickname, null);
         } catch (_err) {
+            // 접속한 적이 있으면 혼자만의 새 로비를 만들지 않고 공용 로비 재연결
+            if (isRetry || this._lobbyEverJoined) {
+                this.scheduleLobbyReconnect();
+                return;
+            }
             // Lobby room may not exist yet - try creating it (first user ever)
             try {
                 await this.lobbyNet.createRoom(RELAY_URL, this.nickname, null);
             } catch (_err) {
                 this.addLobbyMessage('', '로비 채팅 연결 실패. 새로고침해 주세요.', 'system');
+                this.scheduleLobbyReconnect();
             }
         }
+    }
+
+    // 끊긴 로비를 2초, 5초, 이후 15초 간격으로 재연결
+    scheduleLobbyReconnect() {
+        clearTimeout(this._lobbyRetryTimer);
+        const delay = LOBBY_RETRY_DELAYS[Math.min(this._lobbyRetryCount, LOBBY_RETRY_DELAYS.length - 1)];
+        this._lobbyRetryCount++;
+        this._lobbyRetryTimer = setTimeout(() => this.connectToLobbyChat(true), delay);
     }
 
     disconnectFromLobbyChat() {
@@ -417,10 +458,10 @@ class WorkChat {
 
     // ─────────────────── Mention Rendering ───────────────────
 
-    renderMentions(text) {
+    renderMentions(text, myName) {
         const escaped = this.escapeHtml(text);
         return escaped.replace(/@(\S+)/g, (match, word) => {
-            const isMe = word === this.nickname || this.escapeHtml(word) === this.escapeHtml(this.nickname);
+            const isMe = word === myName || this.escapeHtml(word) === this.escapeHtml(myName);
             const cls = isMe ? 'mention mention-me' : 'mention';
             return `<span class="${cls}">@${this.escapeHtml(word)}</span>`;
         });
@@ -430,7 +471,7 @@ class WorkChat {
 
     sendTypingIndicator() {
         if (!this.currentRoomId || this._typingDebounce) return;
-        this.network.send({ type: 'typing', name: this.nickname });
+        this.network.send({ type: 'typing', name: this.joinedName });
         this._typingDebounce = setTimeout(() => { this._typingDebounce = null; }, 2000);
     }
 
@@ -516,8 +557,7 @@ class WorkChat {
         if (existing) return;
         const bar = document.createElement('div');
         bar.className = 'reaction-bar';
-        const emojis = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
-        for (const emoji of emojis) {
+        for (const emoji of REACTION_EMOJIS) {
             const btn = document.createElement('button');
             btn.className = 'reaction-pick';
             btn.textContent = emoji;
@@ -528,33 +568,43 @@ class WorkChat {
             });
             bar.appendChild(btn);
         }
-        bar.addEventListener('mouseleave', () => bar.remove());
+        msgEl.addEventListener('mouseleave', () => bar.remove(), { once: true });
         msgEl.appendChild(bar);
     }
 
     sendReaction(msgId, emoji) {
-        this.network.send({ type: 'reaction', msgId, emoji, name: this.nickname });
-        this.applyReaction(msgId, emoji, this.nickname);
+        this.network.send({ type: 'reaction', msgId, emoji, name: this.joinedName });
+        this.applyReaction(msgId, emoji, this.joinedName);
     }
 
     applyReaction(msgId, emoji, name) {
-        if (!this.reactions[msgId]) this.reactions[msgId] = {};
-        if (!this.reactions[msgId][emoji]) this.reactions[msgId][emoji] = new Set();
-        this.reactions[msgId][emoji].add(name);
+        // 화면에 없는 메시지나 목록에 없는 이모지는 저장하지 않음
+        if (!REACTION_EMOJIS.includes(emoji) || !this.findMessageElement(msgId)) return;
+        if (!this.reactions.has(msgId)) this.reactions.set(msgId, new Map());
+        const emojiMap = this.reactions.get(msgId);
+        if (!emojiMap.has(emoji)) emojiMap.set(emoji, new Set());
+        emojiMap.get(emoji).add(String(name || ''));
         this.renderReactions(msgId);
     }
 
+    // 상대가 보낸 값을 선택자에 넣지 않고 dataset으로 비교
+    findMessageElement(msgId) {
+        if (typeof msgId !== 'string' || !msgId) return null;
+        return Array.from(document.querySelectorAll('#messages [data-msg-id]'))
+            .find(el => el.dataset.msgId === msgId) || null;
+    }
+
     renderReactions(msgId) {
-        const msgEl = document.querySelector(`[data-msg-id="${msgId}"]`);
+        const msgEl = this.findMessageElement(msgId);
         if (!msgEl) return;
         const container = msgEl.querySelector('.msg-reactions');
         if (!container) return;
         container.innerHTML = '';
-        const emojiMap = this.reactions[msgId] || {};
-        for (const [emoji, names] of Object.entries(emojiMap)) {
+        const emojiMap = this.reactions.get(msgId) || new Map();
+        for (const [emoji, names] of emojiMap) {
             if (names.size === 0) continue;
             const badge = document.createElement('button');
-            badge.className = 'reaction-badge' + (names.has(this.nickname) ? ' me' : '');
+            badge.className = 'reaction-badge' + (names.has(this.joinedName) ? ' me' : '');
             badge.textContent = `${emoji} ${names.size}`;
             badge.title = [...names].join(', ');
             badge.addEventListener('click', () => this.sendReaction(msgId, emoji));
@@ -619,15 +669,15 @@ class WorkChat {
         const dmRoomName = `DM: ${this.nickname} ↔ ${targetUser.name}`;
         // Resolve lobbyNet id for the target
         const lobbyUser = this.lobbyUsers.find(lu => lu.name === targetUser.name) || targetUser;
-        this._pendingDMInvite = { targetId: lobbyUser.id, targetName: targetUser.name, password: dmPassword };
-        this.createRoom(dmRoomName, '', dmPassword, 2);
+        const dmInvite = { targetId: lobbyUser.id, targetName: targetUser.name };
+        this.createRoom(dmRoomName, '', dmPassword, 2, dmInvite);
     }
 
     isDisguiseTheme() {
         return this.theme === 'vscode' || this.theme === 'terminal' || this.theme === 'excel';
     }
 
-    addLobbyMessage(name, text, type = 'chat') {
+    addLobbyMessage(name, text, type = 'chat', playerId = null) {
         const el = document.getElementById('lobby-messages');
         if (!el) return;
 
@@ -636,11 +686,11 @@ class WorkChat {
             msg.className = 'msg msg-system';
             msg.textContent = text;
         } else if (this.isDisguiseTheme()) {
-            const isMe = name === this.nickname;
+            const isMe = !!playerId && playerId === this.lobbyNet.playerId;
             msg.className = `msg ${isMe ? 'msg-self' : 'msg-other'}`;
             msg.innerHTML = `<div class="msg-text">${this.escapeHtml(text)}</div>`;
         } else {
-            const isMe = name === this.nickname;
+            const isMe = !!playerId && playerId === this.lobbyNet.playerId;
             msg.className = `msg ${isMe ? 'msg-self' : 'msg-other'}`;
             const now = new Date();
             const time = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
@@ -650,7 +700,7 @@ class WorkChat {
                     <span class="msg-name" style="color:${color}">${this.escapeHtml(name)}</span>
                     <span class="msg-time">${time}</span>
                 </div>
-                <div class="msg-text">${this.renderMentions(text)}</div>
+                <div class="msg-text">${this.renderMentions(text, this.lobbyJoinedName)}</div>
             `;
         }
 
@@ -662,10 +712,14 @@ class WorkChat {
     sendLobbyMessage() {
         const input = document.getElementById('lobby-msg-input');
         const text = input.value.trim();
-        if (!text || !this.lobbyNet.connected) return;
+        if (!text) return;
         if (text === '/clear') {
             document.getElementById('lobby-messages').innerHTML = '';
             input.value = '';
+            return;
+        }
+        if (!this.lobbyNet.connected) {
+            this.showToast('서버 연결이 끊어졌습니다.');
             return;
         }
         this.lobbyNet.sendChat(text);
@@ -707,8 +761,19 @@ class WorkChat {
         if (countEl) countEl.textContent = this.lobbyUsers.length;
     }
 
+    // 접속 성공 시 등록된 이름을 저장하고 재시도 횟수 초기화
+    markLobbyJoined(players) {
+        const me = (players || []).find(p => p.id === this.lobbyNet.playerId);
+        this.lobbyJoinedName = me ? me.name : this.nickname;
+        this._lobbyJoined = true;
+        this._lobbyEverJoined = true;
+        this._lobbyRetryCount = 0;
+        clearTimeout(this._lobbyRetryTimer);
+    }
+
     setupLobbyNetworkHandlers() {
         this.lobbyNet.on('roomCreated', (msg) => {
+            this.markLobbyJoined(msg.players);
             this.lobbyUsers = msg.players || [];
             this.updateLobbyCount();
             this.addLobbyMessage('', '로비에 연결되었습니다.', 'system');
@@ -716,6 +781,7 @@ class WorkChat {
         });
 
         this.lobbyNet.on('joined', (msg) => {
+            this.markLobbyJoined(msg.players);
             this.lobbyUsers = msg.players || [];
             this.updateLobbyCount();
             this.addLobbyMessage('', '로비에 연결되었습니다.', 'system');
@@ -744,33 +810,45 @@ class WorkChat {
         });
 
         this.lobbyNet.on('chat', (msg) => {
-            this.addLobbyMessage(msg.name, msg.message, 'chat');
+            this.addLobbyMessage(msg.name, msg.message, 'chat', msg.playerId);
             if (this.currentRoomId) {
                 this.unreadLobby++;
                 this.updateLobbyBadge();
             }
         });
 
-        this.lobbyNet.on('roomInvite', (msg) => {
-            if (msg.targetId !== this.lobbyNet.playerId) return;
-            // DM 초대는 자동 수락
-            if (msg.roomName && msg.roomName.startsWith('DM:')) {
-                this.showToast(`${msg.fromName}님의 DM에 자동 입장합니다.`);
-                if (this.currentRoomId) {
-                    this.network.leaveRoom();
-                    this.network.disconnect();
-                    this.showWelcomeState();
-                }
-                this.doJoinRoom(msg.roomId, msg.password);
-                return;
-            }
-            this.showInviteDialog(msg.fromName, msg.roomId, msg.roomName, msg.password);
+        // 릴레이가 특정 사용자에게만 전달하는 rtcSignal로 초대 수신
+        this.lobbyNet.on('rtcSignal', (msg) => {
+            const invite = msg.signal;
+            if (!invite || invite.kind !== 'roomInvite') return;
+            const sender = this.lobbyUsers.find(u => u.id === msg.fromId);
+            if (!sender) return;
+            this.handleRoomInvite(invite, sender.name);
         });
 
         this.lobbyNet.on('disconnected', () => {
             this.lobbyUsers = [];
             this.updateLobbyCount();
+            if (this._lobbyJoined) {
+                this._lobbyJoined = false;
+                this.addLobbyMessage('', '로비 연결이 끊어졌습니다. 다시 연결하는 중...', 'system');
+            }
+            // 연결 시도 중의 실패는 openLobbyConnection에서 재시도 예약
+            if (!this._lobbyConnecting) this.scheduleLobbyReconnect();
         });
+    }
+
+    handleRoomInvite(invite, fromName) {
+        if (typeof invite.roomId !== 'string' || !invite.roomId) return;
+        const roomName = String(invite.roomName || '채팅방');
+        const password = invite.password ? String(invite.password) : null;
+        // DM 초대는 자동 수락
+        if (roomName.startsWith('DM:')) {
+            this.showToast(`${fromName}님의 DM에 자동 입장합니다.`);
+            this.doJoinRoom(invite.roomId, password);
+            return;
+        }
+        this.showInviteDialog(fromName, invite.roomId, roomName, password);
     }
 
     // ─────────────────── Room Actions ───────────────────
@@ -794,57 +872,84 @@ class WorkChat {
         }
     }
 
-    async doJoinRoom(roomId, password) {
+    // 방 이동 전에 현재 연결과 예약된 재접속 정리
+    leaveCurrentConnection() {
+        this.clearReconnectState();
         if (this.currentRoomId) {
             this.network.leaveRoom();
             this.network.disconnect();
+            this.currentRoomId = null;
         }
+    }
+
+    clearReconnectState() {
+        this._lastRoomId = null;
+        this._lastRoomPassword = null;
+        this._previousPlayerIds.clear();
+        clearTimeout(this._reconnectTimer);
+    }
+
+    // 입장 실패 시 이전 방 화면이 남지 않도록 로비로 복귀
+    returnToLobbyAfterFailure() {
+        if (document.getElementById('chat-state').style.display !== 'none') {
+            this.showWelcomeState();
+            this.setMobileView('rooms');
+        }
+        this.startRoomListRefresh();
+        this.fetchAndRenderRooms();
+        this.connectToLobbyChat();
+    }
+
+    async doJoinRoom(roomId, password, isRejoin = false) {
+        if (!isRejoin) this.leaveCurrentConnection();
         this.stopRoomListRefresh();
+        this._pendingRoomSettings = null;
+        this._pendingDMInvite = null;
+        this._joinPassword = password || null;
 
         try {
             await this.network.joinRoom(RELAY_URL, roomId, this.nickname, password);
         } catch (e) {
+            if (e && e.superseded) return;
             const msg = (e.message || '').toLowerCase();
             if (msg.includes('password') || msg.includes('wrong')) {
                 this.showToast('비밀번호가 틀렸습니다.');
             } else {
                 this.showToast('방에 입장할 수 없습니다.');
             }
-            this.startRoomListRefresh();
-            this.fetchAndRenderRooms();
-            // Reconnect to lobby
-            this.connectToLobbyChat();
+            this.returnToLobbyAfterFailure();
         }
     }
 
-    async createRoom(roomName, topic, password, maxPlayers) {
-        if (this.currentRoomId) {
-            this.network.leaveRoom();
-            this.network.disconnect();
-        }
+    async createRoom(roomName, topic, password, maxPlayers, dmInvite = null) {
+        this.leaveCurrentConnection();
         this.stopRoomListRefresh();
-
-        try {
-            await this.network.createRoom(RELAY_URL, this.nickname, password);
-            this.currentPassword = password || null;
-            this.network.setMetadata({
+        this._pendingDMInvite = dmInvite;
+        // roomCreated 응답에는 설정이 비어 있으므로 요청한 값을 보관
+        this._pendingRoomSettings = {
+            password: password || null,
+            metadata: {
                 roomName,
                 topic: topic || '',
                 password: !!password,
                 maxPlayers: maxPlayers || MAX_PLAYERS_DEFAULT,
-            });
-        } catch (_err) {
+            },
+        };
+
+        try {
+            await this.network.createRoom(RELAY_URL, this.nickname, password);
+        } catch (e) {
+            if (e && e.superseded) return;
+            this._pendingRoomSettings = null;
+            this._pendingDMInvite = null;
             this.showToast('방 생성에 실패했습니다. 잠시 후 다시 시도해주세요.');
-            this.startRoomListRefresh();
-            this.connectToLobbyChat();
+            this.returnToLobbyAfterFailure();
         }
     }
 
     leaveRoom() {
         // 의도적 퇴장 시 재접속 상태 초기화
-        this._lastRoomId = null;
-        this._lastRoomPassword = null;
-        clearTimeout(this._reconnectTimer);
+        this.clearReconnectState();
         this.network.leaveRoom();
         this.network.disconnect();
         this.showWelcomeState();
@@ -859,9 +964,13 @@ class WorkChat {
 
     checkNicknameUniqueness(players) {
         const myId = this.network.playerId;
-        const duplicate = players.find(p => p.id !== myId && p.name === this.nickname);
+        // 자동 재입장 시 아직 정리되지 않은 내 이전 세션은 중복에서 제외
+        const duplicate = players.find(p =>
+            p.id !== myId && p.name === this.joinedName && !this._previousPlayerIds.has(p.id)
+        );
         if (duplicate) {
-            this.showToast(`이미 "${this.nickname}" 닉네임을 사용 중인 사람이 있습니다.`);
+            this.clearReconnectState();
+            this.showToast(`이미 "${this.joinedName}" 닉네임을 사용 중인 사람이 있습니다.`);
             this.network.leaveRoom();
             this.network.disconnect();
             this.showWelcomeState();
@@ -880,7 +989,7 @@ class WorkChat {
         if (el) el.innerHTML = '';
     }
 
-    addMessage(name, text, type = 'chat', msgId = null) {
+    addMessage(name, text, type = 'chat', msgId = null, playerId = null) {
         const el = document.getElementById('messages');
         if (!el) return;
 
@@ -889,12 +998,12 @@ class WorkChat {
             msg.className = 'msg msg-system';
             msg.textContent = text;
         } else if (this.isDisguiseTheme()) {
-            const isMe = name === this.nickname;
+            const isMe = !!playerId && playerId === this.network.playerId;
             msg.className = `msg ${isMe ? 'msg-self' : 'msg-other'}`;
             msg.innerHTML = `<div class="msg-text">${this.escapeHtml(text)}</div>`;
         } else {
-            const isMe = name === this.nickname;
-            const mentionsMe = !isMe && text.includes('@' + this.nickname);
+            const isMe = !!playerId && playerId === this.network.playerId;
+            const mentionsMe = !isMe && text.includes('@' + this.joinedName);
             msg.className = `msg ${isMe ? 'msg-self' : 'msg-other'}${mentionsMe ? ' msg-mention' : ''}`;
             if (msgId) msg.dataset.msgId = msgId;
             const now = new Date();
@@ -905,7 +1014,7 @@ class WorkChat {
                     <span class="msg-name" style="color:${color}">${this.escapeHtml(name)}</span>
                     <span class="msg-time">${time}</span>
                 </div>
-                <div class="msg-text">${this.renderMentions(text)}</div>
+                <div class="msg-text">${this.renderMentions(text, this.joinedName)}</div>
                 <div class="msg-reactions"></div>
             `;
 
@@ -1058,15 +1167,25 @@ class WorkChat {
     }
 
     sendRoomInvite(targetId, targetName) {
-        this.lobbyNet.send({
-            type: 'roomInvite',
-            targetId,
-            fromName: this.nickname,
-            roomId: this.currentRoomId,
-            roomName: this.currentRoomName,
-            password: this.currentPassword,
-        });
+        if (!this.lobbyNet.connected) {
+            this.showToast('서버 연결이 끊어졌습니다.');
+            return;
+        }
+        this.sendInviteSignal(targetId);
         this.showToast(`${targetName}님에게 초대장을 보냈습니다.`);
+    }
+
+    sendInviteSignal(targetId) {
+        this.lobbyNet.send({
+            type: 'rtcSignal',
+            targetId,
+            signal: {
+                kind: 'roomInvite',
+                roomId: this.currentRoomId,
+                roomName: this.currentRoomName,
+                password: this.currentPassword,
+            },
+        });
     }
 
     showInviteDialog(fromName, roomId, roomName, password) {
@@ -1095,11 +1214,6 @@ class WorkChat {
         document.getElementById('btn-invite-accept').addEventListener('click', () => {
             clearTimeout(autoCloseTimer);
             d.remove();
-            if (this.currentRoomId) {
-                this.network.leaveRoom();
-                this.network.disconnect();
-                this.showWelcomeState();
-            }
             this.doJoinRoom(roomId, password);
         });
         document.getElementById('btn-invite-decline').addEventListener('click', () => {
@@ -1168,13 +1282,32 @@ class WorkChat {
 
     // ─────────────────── Room Network Handlers ───────────────────
 
+    // 서버 참가자 목록을 기준으로 방장 상태 갱신, 내가 새 방장이면 true 반환
+    syncHostFromPlayers(players) {
+        const host = (players || []).find(p => p.isHost);
+        if (!host) return false;
+        const wasHost = this.isHost;
+        this.displayHostId = host.id;
+        this.isHost = host.id === this.network.playerId;
+        this.network.isHost = this.isHost;
+        return this.isHost && !wasHost;
+    }
+
+    setJoinedName(players) {
+        const me = (players || []).find(p => p.id === this.network.playerId);
+        this.joinedName = me ? me.name : this.nickname;
+    }
+
     setupNetworkHandlers() {
         this.network.on('roomCreated', (msg) => {
-            this._lastRoomId = null;
-            this._lastRoomPassword = null;
-            clearTimeout(this._reconnectTimer);
+            this.clearReconnectState();
+            this.setJoinedName(msg.players);
             this.currentRoomId = msg.roomId;
-            const meta = msg.metadata || {};
+            const pending = this._pendingRoomSettings;
+            this._pendingRoomSettings = null;
+            const meta = Object.assign({}, pending ? pending.metadata : null, msg.metadata);
+            this.currentPassword = pending ? pending.password : null;
+            if (pending) this.network.setMetadata(pending.metadata);
             this.currentRoomName = meta.roomName || this.nickname + '의 방';
             this.currentRoomTopic = meta.topic || '';
             this.isPrivateRoom = !!meta.password;
@@ -1188,16 +1321,9 @@ class WorkChat {
             this.fetchAndRenderRooms();
 
             if (this._pendingDMInvite) {
-                const { targetId, targetName, password } = this._pendingDMInvite;
+                const { targetId, targetName } = this._pendingDMInvite;
                 this._pendingDMInvite = null;
-                this.lobbyNet.send({
-                    type: 'roomInvite',
-                    targetId,
-                    fromName: this.nickname,
-                    roomId: this.currentRoomId,
-                    roomName: this.currentRoomName,
-                    password,
-                });
+                this.sendInviteSignal(targetId);
                 this.addMessage('', `${targetName}님에게 DM 초대를 보냈습니다.`, 'system');
             }
         });
@@ -1210,6 +1336,8 @@ class WorkChat {
 
             const meta = msg.metadata || {};
             this.currentRoomId = msg.roomId;
+            this.currentPassword = this._joinPassword;
+            this.setJoinedName(msg.players);
             this.currentRoomName = meta.roomName || '채팅방';
             this.currentRoomTopic = meta.topic || '';
             this.isPrivateRoom = !!meta.password;
@@ -1217,8 +1345,8 @@ class WorkChat {
             this.isHost = false;
 
             const players = msg.players || [];
-            const hostPlayer = players.find(p => p.isHost);
-            this.displayHostId = ((hostPlayer === null || hostPlayer === void 0 ? void 0 : hostPlayer.id)) || null;
+            this.displayHostId = null;
+            this.syncHostFromPlayers(players);
 
             if (!this.checkNicknameUniqueness(players)) return;
 
@@ -1230,12 +1358,15 @@ class WorkChat {
 
         this.network.on('playerJoined', (msg) => {
             if (msg.player) {
-                if (msg.player.name === this.nickname && msg.player.id !== this.network.playerId) {
-                    this.showToast(`닉네임 중복: "${this.nickname}" 사용자가 입장했습니다.`);
+                if (msg.player.name === this.joinedName && msg.player.id !== this.network.playerId) {
+                    this.showToast(`닉네임 중복: "${this.joinedName}" 사용자가 입장했습니다.`);
                 }
                 this.addMessage('', `${msg.player.name}님이 입장했습니다.`, 'system');
             }
-            if (msg.players) this.renderUsers(msg.players);
+            if (msg.players) {
+                this.syncHostFromPlayers(msg.players);
+                this.renderUsers(msg.players);
+            }
             // Update room list to reflect new count
             this.fetchAndRenderRooms();
         });
@@ -1269,8 +1400,7 @@ class WorkChat {
 
         this.network.on('roomState', (msg) => {
             if (msg.players) {
-                const hostPlayer = msg.players.find(p => p.isHost);
-                if (hostPlayer) this.displayHostId = hostPlayer.id;
+                this.syncHostFromPlayers(msg.players);
                 this.renderUsers(msg.players);
             }
             if (msg.metadata) {
@@ -1285,16 +1415,22 @@ class WorkChat {
                     if (topicEl) topicEl.textContent = meta.topic ? ` · ${meta.topic}` : '';
                 }
                 if (meta.maxPlayers) this.maxPlayers = meta.maxPlayers;
+                if (meta.password !== undefined) {
+                    this.isPrivateRoom = !!meta.password;
+                    document.getElementById('room-lock-icon').textContent = this.isPrivateRoom ? '🔒' : '';
+                }
+                this.updateHostUI();
                 this.updateRoomInfoPanel();
             }
         });
 
         this.network.on('chat', (msg) => {
-            this.addMessage(msg.name, msg.message, 'chat', msg.msgId || null);
+            this.addMessage(msg.name, msg.message, 'chat', msg.msgId || null, msg.playerId);
         });
 
         this.network.on('typing', (msg) => {
-            if (msg.name !== this.nickname) this.showTypingIndicator(msg.name);
+            const isMe = msg.playerId ? msg.playerId === this.network.playerId : msg.name === this.joinedName;
+            if (!isMe) this.showTypingIndicator(String(msg.name || '').slice(0, NICKNAME_MAX));
         });
 
         this.network.on('topicChange', (msg) => {
@@ -1323,7 +1459,7 @@ class WorkChat {
             this.showToast('채팅방에서 퇴장 처리되었습니다.');
         });
 
-        // Host transfer (server broadcasts to all via default case)
+        // 방장 이전 알림. 최종 방장 상태는 뒤이어 오는 roomState로 확정
         this.network.on('hostTransfer', (msg) => {
             const targetUser = this.users.find(u => u.id === msg.targetId);
             if (!targetUser) return;
@@ -1331,6 +1467,7 @@ class WorkChat {
             this.displayHostId = msg.targetId;
             if (msg.targetId === this.network.playerId && !this.isHost) {
                 this.isHost = true;
+                this.network.isHost = true;
                 this.addMessage('', '방장 권한을 받았습니다.', 'system');
                 this.updateHostUI();
             }
@@ -1342,6 +1479,7 @@ class WorkChat {
                 // 재접속을 위해 방 정보 저장
                 this._lastRoomId = this.currentRoomId;
                 this._lastRoomPassword = this.currentPassword;
+                if (this.network.playerId) this._previousPlayerIds.add(this.network.playerId);
                 this.showWelcomeState();
                 this.fetchAndRenderRooms();
                 this.startRoomListRefresh();
@@ -1351,7 +1489,7 @@ class WorkChat {
                 clearTimeout(this._reconnectTimer);
                 this._reconnectTimer = setTimeout(() => {
                     if (this._lastRoomId && !this.currentRoomId) {
-                        this.doJoinRoom(this._lastRoomId, this._lastRoomPassword);
+                        this.doJoinRoom(this._lastRoomId, this._lastRoomPassword, true);
                     }
                 }, 2000);
             }
@@ -1556,7 +1694,7 @@ class WorkChat {
 
     handleSetupSubmit() {
         const input = document.getElementById('setup-name');
-        const name = input.value.trim();
+        const name = normalizeNickname(input.value);
         if (!name) { this.showToast('닉네임을 입력해주세요.'); input.focus(); return; }
         if (name.length < 2) { this.showToast('닉네임은 2자 이상이어야 합니다.'); input.focus(); return; }
 
@@ -1629,7 +1767,7 @@ class WorkChat {
     }
 
     handleNameSave() {
-        const newName = document.getElementById('settings-name').value.trim();
+        const newName = normalizeNickname(document.getElementById('settings-name').value);
         if (!newName) { this.showToast('닉네임을 입력해주세요.'); return; }
         if (newName.length < 2) { this.showToast('닉네임은 2자 이상이어야 합니다.'); return; }
 

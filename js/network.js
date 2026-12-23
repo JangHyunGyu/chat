@@ -12,6 +12,7 @@ class NetworkClient {
         this.pingInterval = null;
         this.myPing = 0;
         this.playerPings = {};
+        this.cancelPending = null; // 응답 대기 중인 연결 요청 취소 함수
     }
 
     on(event, handler) {
@@ -53,25 +54,46 @@ class NetworkClient {
 
     _connect(wsUrl) {
         return new Promise((resolve, reject) => {
+            // 응답 전 새 연결 요청 시 이전 소켓 정리
+            const previous = this.ws;
+            let ws;
             try {
-                this.ws = new WebSocket(wsUrl);
+                ws = new WebSocket(wsUrl);
             } catch (e) {
                 reject(e);
                 return;
             }
+            if (this.cancelPending) this.cancelPending();
+            this.ws = ws;
+            this.connected = false;
+            if (previous) previous.close();
 
-            const timeout = setTimeout(() => { var __oc0;
+            // 교체되거나 의도적으로 닫힌 소켓의 늦은 이벤트 구분
+            const isCurrent = () => this.ws === ws;
+
+            const timeout = setTimeout(() => {
+                if (isCurrent()) this.connected = false;
                 reject(new Error('Connection timeout'));
-                (((__oc0 = this.ws) === null || __oc0 === void 0 ? void 0 : __oc0.close()));
+                ws.close();
             }, 8000);
 
-            this.ws.onopen = () => {
+            // 닫힘 이벤트가 늦게 오거나 오지 않아도 대기 중인 호출 종료
+            this.cancelPending = () => {
+                clearTimeout(timeout);
+                const error = new Error('Connection superseded');
+                error.superseded = true;
+                reject(error);
+            };
+
+            ws.onopen = () => {
+                if (!isCurrent()) return;
                 this.connected = true;
                 this.emit('connected');
                 this.startPingLoop();
             };
 
-            this.ws.onmessage = (event) => {
+            ws.onmessage = (event) => {
+                if (!isCurrent()) return;
                 try {
                     const msg = JSON.parse(event.data);
                     this.handleMessage(msg);
@@ -87,14 +109,17 @@ class NetworkClient {
                 }
             };
 
-            this.ws.onclose = (e) => {
+            ws.onclose = (e) => {
+                if (!isCurrent()) return;
                 clearTimeout(timeout);
                 this.connected = false;
                 this.stopPingLoop();
+                reject(new Error(e.reason || 'Connection closed'));
                 this.emit('disconnected', { code: e.code, reason: e.reason });
             };
 
-            this.ws.onerror = (e) => {
+            ws.onerror = (e) => {
+                if (!isCurrent()) return;
                 clearTimeout(timeout);
                 this.emit('error', e);
                 reject(e);
@@ -162,8 +187,7 @@ class NetworkClient {
         this.send({ type: 'kick', targetId });
     }
 
-    // 방장 권한 넘기기 (클라이언트 브로드캐스트 방식)
-    // 서버는 메시지를 모든 클라이언트에 broadcast하고, 원래 방장은 퇴장
+    // 방장 권한 넘기기: 릴레이가 방장을 바꾼 뒤 hostTransfer와 roomState 전송
     transferHost(targetId) {
         this.send({ type: 'hostTransfer', targetId });
     }
@@ -186,6 +210,10 @@ class NetworkClient {
         this.isHost = false;
         this.myPing = 0;
         this.playerPings = {};
+        if (this.cancelPending) {
+            this.cancelPending();
+            this.cancelPending = null;
+        }
         if (this.ws) {
             this.ws.close();
             this.ws = null;

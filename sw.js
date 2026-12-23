@@ -1,12 +1,12 @@
 // Chat Service Worker - PWA offline support
-const CACHE = 'chat-v3';
+const CACHE = 'chat-v4';
 const ASSETS = [
     '/',
     '/index.html',
-    '/css/style.css?v=5',
-    '/js/network.js?v=3',
-    '/js/app.js?v=3',
-    '/manifest.json?v=3',
+    '/css/style.css?v=7',
+    '/js/network.js?v=4',
+    '/js/app.js?v=4',
+    '/manifest.json?v=4',
     '/icons/icon.svg',
     '/icons/icon-192.png',
     '/icons/icon-512.png',
