@@ -163,7 +163,14 @@ test('a dropped lobby connection is retried in the shared lobby', async () => {
   assert.equal(FakeSocket.all.length, sockets + 1);
   assert.match(FakeSocket.all.at(-1).url, /action=join&room=global/);
   assert.equal(app._lobbyRetryCount, 2);
-  clearTimeout(app._lobbyRetryTimer);
+
+  // A refused connection fires error, then close: it must count as one attempt.
+  const refused = app.connectToLobbyChat(true);
+  FakeSocket.all.at(-1).onerror(new Error('refused'));
+  await refused;
+  FakeSocket.all.at(-1).drop();
+  assert.equal(app._lobbyRetryCount, 3);
+  app.clearLobbyRetryTimer();
 
   element('lobby-msg-input').value = '안녕';
   app.sendLobbyMessage();

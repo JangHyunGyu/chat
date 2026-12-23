@@ -17,7 +17,7 @@ function normalizeNickname(value) {
 // ─── PWA: Service Worker Registration ───
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js?v=4').catch(() => {});
+    navigator.serviceWorker.register('/sw.js?v=5').catch(() => {});
     });
 }
 
@@ -402,7 +402,7 @@ class WorkChat {
         if (this.lobbyNet.connected) return Promise.resolve();
         // 동시에 두 번 연결하면 앞선 연결이 끊기므로 진행 중인 요청 공유
         if (this._lobbyConnecting) return this._lobbyConnecting;
-        clearTimeout(this._lobbyRetryTimer);
+        this.clearLobbyRetryTimer();
         this._lobbyConnecting = this.openLobbyConnection(isRetry)
             .then(() => { this._lobbyConnecting = null; });
         return this._lobbyConnecting;
@@ -430,10 +430,16 @@ class WorkChat {
 
     // 끊긴 로비를 2초, 5초, 이후 15초 간격으로 재연결
     scheduleLobbyReconnect() {
-        clearTimeout(this._lobbyRetryTimer);
+        // 연결 실패 한 번에 error와 close가 연달아 와도 한 번만 예약
+        if (this._lobbyRetryTimer) return;
         const delay = LOBBY_RETRY_DELAYS[Math.min(this._lobbyRetryCount, LOBBY_RETRY_DELAYS.length - 1)];
         this._lobbyRetryCount++;
         this._lobbyRetryTimer = setTimeout(() => this.connectToLobbyChat(true), delay);
+    }
+
+    clearLobbyRetryTimer() {
+        clearTimeout(this._lobbyRetryTimer);
+        this._lobbyRetryTimer = null;
     }
 
     disconnectFromLobbyChat() {
@@ -768,7 +774,7 @@ class WorkChat {
         this._lobbyJoined = true;
         this._lobbyEverJoined = true;
         this._lobbyRetryCount = 0;
-        clearTimeout(this._lobbyRetryTimer);
+        this.clearLobbyRetryTimer();
     }
 
     setupLobbyNetworkHandlers() {
